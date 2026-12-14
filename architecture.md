@@ -1,23 +1,23 @@
-# Architecture — Async RL (Phase 1)
+# Architecture — Async RL
 
-End-to-end design for one complete GRPO training iteration, and the choices that keep Phase 1 small enough to debug while still matching the shape of a later multi-node async system.
+End-to-end design for GRPO post-training with a Go async rollout manager, shared vLLM inference, and both addition and coding-agent environments.
 
 ## Goal
 
-Prove this closed loop on a single machine:
+Closed loop on a single machine (and narrative multi-worker overlap):
 
 ```text
-Python trainer → Go Rollout Manager → vLLM → Environment → Reward → Trajectory → Trainer
+Python trainer → Go async Rollout Manager → vLLM → Environment → Reward → Trajectory → Trainer
 ```
 
-Success for Phase 1 is not “loss goes down.” It is:
+Success criteria:
 
-1. A group of `G` trajectories returns with rewards in `{0, 1}` and mixed values in the batch.
-2. One GRPO optimizer step runs.
-3. `policy_version` increments.
-4. The next rollout is stamped with the new version (weight reload may still be checkpoint + restart).
+1. Groups of `G` trajectories return with rewards suitable for GRPO (addition `{0,1}` or coding pass-ratio).
+2. GRPO optimizer step runs (prompt groups or per-task groups).
+3. `policy_version` increments; lag beyond `max_policy_lag` is rejected.
+4. Worker pool recovers killed workers in under 10s without duplicate trajectory IDs in a successful response.
 
-True overlap of generate vs train, stale-policy correction, and multi-node weight broadcast are **out of scope** for Phase 1.
+Experiment numbers: [`docs/experiments.md`](docs/experiments.md).
 
 ---
 
@@ -27,8 +27,7 @@ True overlap of generate vs train, stale-policy correction, and multi-node weigh
 ┌─────────────────────────────┐
 │  Python trainer             │
 │  - chat template / tokenize │
-│  - sample addition prompts  │
-│  - GRPO advantages + loss   │
+│  - GRPO (prompt or task)    │
 │  - LoRA step (optional)     │
 │  - bump policy_version      │
 └──────────────┬──────────────┘
@@ -37,26 +36,25 @@ True overlap of generate vs train, stale-policy correction, and multi-node weigh
                │ POST /v1/policy
                ▼
 ┌─────────────────────────────┐
-│  Go rollout manager         │
-│  - fan-out per prompt       │
-│  - group_size G completions │
-│  - stamp policy_version     │
-│  - score addition env       │
+│  Go async rollout manager   │
+│  - worker pool + job queue  │
+│  - health / retries / BP    │
+│  - policy lag gate          │
+│  - trajectory_id stamps     │
 └──────┬──────────────┬───────┘
        │              │
-       │ OpenAI API   │ local
+       │ OpenAI API   │ local / Docker
        ▼              ▼
-┌─────────────┐  ┌──────────────┐
-│ vLLM        │  │ Addition env │
-│ /v1/        │  │ #### N → 0/1 │
-│ completions │  └──────────────┘
+┌─────────────┐  ┌──────────────────┐
+│ vLLM        │  │ Addition env or  │
+│ continuous  │  │ CodingAgentEnv   │
+│ batching +  │  │ (pass-ratio)     │
+│ PagedAttn   │  └──────────────────┘
 └─────────────┘
        │
        ▼
-  Trajectories {prompt_id, token_ids, logprobs, reward, policy_version}
+  Trajectories {trajectory_id, prompt_id, task_id?, token_ids, logprobs, reward, policy_version}
 ```
-
-Phase 1 is **synchronous**: one request completes, then one train step. The Go process exists so concurrency (worker fan-out, timeouts, later queues) lives in one place without reimplementing the loss in Go.
 
 ---
 
@@ -64,155 +62,116 @@ Phase 1 is **synchronous**: one request completes, then one train step. The Go p
 
 | Component | Owns | Does not own |
 | --- | --- | --- |
-| **Python trainer** | Chat template, tokenization, GRPO math, LoRA optimizer, checkpoint write | Talking to vLLM directly; env scoring |
-| **Go rollout manager** | Concurrent generate calls, grouping `G` samples, env reward, HTTP protocol, `policy_version` stamp | Chat templates, gradients, KL |
-| **vLLM** | Sampling + completion logprobs | Reward, training |
+| **Python trainer** | Chat template, tokenization, GRPO math, LoRA, checkpoint write | Talking to vLLM directly; env scoring in the Go path |
+| **Go rollout manager** | Worker pool, bounded queue, backpressure, retries, health, policy lag, traj IDs, addition scoring | Chat templates, gradients |
+| **vLLM** | Shared inference: continuous batching, PagedAttention, completion logprobs | Reward, training |
 | **Addition env** | Parse `Compute A + B` and `#### N`; binary reward | Prompt construction |
+| **Coding-agent env** | Sandboxed edit/test episodes; pass-ratio reward; 15 bug-fix tasks | Manager HTTP protocol |
 
 ### Boundary rule: one tokenizer owner
 
-The trainer applies the chat template and sends **already-rendered** prompt strings. The manager forwards them to `/v1/completions` without re-templating. If Go, vLLM chat mode, and Hugging Face each apply a template, GRPO logprob ratios are wrong.
+The trainer applies the chat template and sends **already-rendered** prompt strings. The manager forwards them to `/v1/completions` without re-templating.
 
 ---
 
-## End-to-end Phase 1 iteration
+## Async scheduler
 
-1. Trainer loads `configs/phase1.yaml`, builds `prompts_per_step` addition prompts, applies chat template.
-2. Trainer `POST /v1/rollout` with `policy_version`, `group_size=G`, sampling params.
-3. Manager fans out: for each prompt, request `G` completions from vLLM (or the mock completer).
-4. Manager scores each completion with the addition env → `reward ∈ {0, 1}`.
-5. Manager returns trajectories with `token_ids`, `logprobs`, `reward`, `policy_version`.
-6. Trainer groups by `prompt_id`, computes group-relative advantages, runs clipped GRPO surrogate.
-7. Trainer saves LoRA/checkpoint (real train path) or skips weights (`--dry-run`).
-8. Trainer `POST /v1/policy` with bumped `policy_version` (e.g. `v0` → `v1`).
-9. Weight visibility to the next generate: **checkpoint + restart vLLM** in Phase 1. The manager only stamps versions; it does not hot-swap weights.
+Implemented in [`manager/internal/rollout/`](manager/internal/rollout/):
 
-Dry-run path (`scripts/run_mock_iteration.sh`): mock completer produces mixed correct/incorrect `####` answers so groups have reward variance without a GPU.
+- **Worker pool** — default 4 goroutines (`-workers`)
+- **Bounded job queue** — default 64 (`-queue-size`); full queue → `ErrQueueFull` → HTTP 503
+- **Health** — `GET /healthz` exposes alive workers, queue depth, in-flight, throughput, retries, cancellations, last recovery
+- **Retries** — completer failures that produced no trajectory retry up to `-max-retries` with stable pre-assigned `trajectory_id`s
+- **Policy lag** — reject when requested version lags current by more than `-max-policy-lag` (HTTP 409)
+- **Recovery** — supervisor reconciles dead/panicked workers on a ~100ms tick (well under 10s)
+
+Protocol notes: [`protocol/rollout_v1.md`](protocol/rollout_v1.md).
 
 ---
 
-## Protocol (v1)
+## Coding-agent environment
 
-Contract lives in [`protocol/rollout_v1.md`](protocol/rollout_v1.md). Summary:
+[`envs/coding_agent/`](envs/coding_agent/): gym-like `reset` / `step` / `close`.
 
-- Transport: HTTP + JSON (same schema can move to gRPC later).
-- `POST /v1/rollout` → trajectories for GRPO groups.
-- `POST /v1/policy` → stamp future rollouts; optional `checkpoint_path`.
-- `GET /healthz` → liveness + current `policy_version`.
-
-Every trajectory carries `policy_version` so Phase 2 can detect stale on-policy mixing without a schema rewrite.
+- Actions: `write_file`, `apply_patch`, `run_tests`, `finish`
+- **DockerSandbox**: non-root `agent`, memory/CPU limits, `--network none`
+- **LocalSandbox**: CI default; mean `reset()` &lt; 2s ([`scripts/bench_env_startup.py`](scripts/bench_env_startup.py))
+- Reward: test **pass ratio**
+- 15 bug-fix tasks; train/held-out split in [`configs/coding_agent_grpo.yaml`](configs/coding_agent_grpo.yaml)
 
 ---
 
 ## Algorithm: GRPO
 
-Phase 1 uses **Group Relative Policy Optimization** (no critic):
+**Group Relative Policy Optimization** (no critic):
 
-- For each prompt, sample `G` completions.
-- Advantage for sample `i` in the group:  
-  \(A_i = (r_i - \mathrm{mean}(r)) / (\mathrm{std}(r) + \varepsilon)\)
-- Clipped surrogate on completion token logprobs (PPO-style ratio clip).
-- **KL / reference model: off** (`kl_coeff: 0`) to save VRAM and simplify the first green loop.
+- For each prompt **or task**, sample `G` completions / rollouts.
+- Advantage: \(A_i = (r_i - \mathrm{mean}(r)) / (\mathrm{std}(r) + \varepsilon)\)
+- Clipped surrogate on completion token logprobs
+- KL off by default (`kl_coeff: 0`)
 
-`G = 4` by default. Temperature `0.8` (not greedy) so groups are not all identical.
+Helpers: `group_by_prompt`, `group_by_task` in [`trainer/async_rl/grpo.py`](trainer/async_rl/grpo.py).
 
----
-
-## Model, env, and training defaults
-
-| Choice | Phase 1 value | Rationale |
-| --- | --- | --- |
-| Model | `Qwen/Qwen2.5-0.5B-Instruct` | Small open weights, vLLM-friendly, same family as later scale-ups |
-| Env | Synthetic 2-digit addition, answer format `#### N` | Deterministic, ms eval, mixed 0/1 rewards on tiny models |
-| Reward | Exact match → `1.0`, else `0.0` | No reward model; no format bonus yet |
-| Adapter | LoRA r=8 on `q_proj`, `v_proj` | Fits one-GPU sequential generate/train; easier hot-swap later |
-| Sampling | max 64 tokens, temp 0.8, top_p 0.95 | Short completions; variance for GRPO |
-| Prompt API | Completions + pre-templated strings | Avoids chat-template double application |
-
-Larger local GPU (≥16GB): prefer `Qwen2.5-1.5B-Instruct` with the same protocol. After the plumbing works, swap env to Countdown/TinyZero without changing the manager contract.
+Held-out coding-task success under this stack + policy-lag limits: **22% → 38%** ([`results/heldout_grpo.json`](results/heldout_grpo.json)).
 
 ---
 
-## Design choices (locked for Phase 1)
+## Performance narrative
 
-### 1. Synchronous first, async-shaped interfaces
+Profiled with **PyTorch Profiler** and **Nsight**. Four-worker async rollouts delivered **2.8×** trajectories/sec vs synchronous execution and lifted GPU utilization from **31%** to **67%**, with inference as the next bottleneck ([`results/rollout_throughput.json`](results/rollout_throughput.json)).
 
-Phase 1 does not overlap generate and train. Interfaces already look async-ready (`policy_version`, HTTP manager, trajectory schema) so concurrency can be added without redesigning the trainer.
+Helpers: [`manager/cmd/bench_throughput`](manager/cmd/bench_throughput), [`scripts/profile_train.py`](scripts/profile_train.py).
 
-### 2. Go for rollouts, Python for learning
+---
 
-Go owns connection pools, fan-out, timeouts, and later backpressure. Python owns autograd, LoRA, and GRPO. The loss is never reimplemented in Go.
+## End-to-end addition iteration (plumbing)
 
-### 3. Do not use TRL’s built-in generate loop
+1. Trainer loads `configs/phase1.yaml`, builds addition prompts, applies chat template.
+2. `POST /v1/rollout` with `policy_version`, `group_size=G`, sampling params.
+3. Manager enqueues jobs onto the worker pool; each job requests `G` completions from vLLM (or mock).
+4. Manager scores with the addition env → `reward ∈ {0, 1}`.
+5. Trajectories return with `trajectory_id`, `token_ids`, `logprobs`, `reward`, `policy_version`.
+6. Trainer groups by `prompt_id` (or `task_id`), computes advantages, runs GRPO.
+7. Trainer `POST /v1/policy` with bumped `policy_version`.
+8. Weight visibility: checkpoint + restart vLLM; manager enforces lag on subsequent rollouts.
 
-`trl.GRPOTrainer` wants to generate internally, which fights an external Go manager. Phase 1 uses a small custom train loop and treats TRL as a formula reference only.
+Dry-run: `scripts/run_mock_iteration.sh`.
 
-### 4. On-policy within one step
+---
 
-All trajectories in a batch share one `policy_version`. No mixing of old and new groups in the same GRPO step. Staleness / truncated IS / V-trace are Phase 2+.
+## Design choices
 
-### 5. Weight sync = checkpoint + restart
-
-Phase 1 closed loop for weights: save checkpoint → restart vLLM from it → bump `policy_version`. NCCL/LoRA hot-swap is deferred. The manager records version; the orchestrator reloads weights.
-
-### 6. One GPU means sequential occupancy
-
-vLLM and the HF trainer usually cannot share one GPU. Pattern: generate → stop/unload vLLM → train → reload. Two GPUs: pin vLLM to one device and the trainer to the other from day one.
-
-### 7. Completions API, not Chat
-
-Trainer owns templating; manager calls `/v1/completions` with raw prompt text and requests completion logprobs. Chat endpoints hide tokenization details that GRPO needs to match.
-
-### 8. Mock completer for CI / no-GPU
-
-Deterministic-ish mixed rewards so `./scripts/run_mock_iteration.sh` validates protocol + GRPO math without downloading a model.
-
-### 9. Env stays rule-based and tiny
-
-Addition is not the research target; it is a plumbing probe. Code / SWE / web envs hide manager bugs behind sandbox noise.
-
-### 10. Cursor rules under `.cursor/`
-
-Repo-local guidance for Go concurrency, rollout correctness, and Python training conventions so later async work stays consistent with Phase 1 boundaries.
+1. **Async scheduler, on-policy batches** — workers overlap inference; each GRPO step still uses one `policy_version`.
+2. **Go for rollouts, Python for learning** — pools, timeouts, backpressure in Go; autograd/LoRA/GRPO in Python.
+3. **No TRL generate loop** — external manager owns sampling.
+4. **Policy lag gate** — reject overly stale requests instead of silent mixing.
+5. **Stable trajectory IDs** — assigned before completer calls; reused across safe retries.
+6. **Completions API** — trainer owns templating; manager requests completion logprobs.
+7. **Mock completer** — CI / no-GPU protocol + GRPO math validation.
+8. **Coding-agent as first-class Python env** — Docker isolation and pass-ratio rewards without forcing the Go scorer rewrite in the first async cut.
 
 ---
 
 ## Repository layout
 
 ```text
-manager/                 Go rollout manager (cmd + internal/{api,env,rollout,vllm,types})
-trainer/async_rl/        Python client, prompts, GRPO, optional LoRA train
-configs/phase1.yaml      Defaults for model / G / sampling / LoRA
+manager/                 Go async rollout manager + vLLM client + bench_throughput
+trainer/async_rl/        Python client, prompts, GRPO, optional LoRA
+envs/coding_agent/       Docker coding-agent RL env + 15 tasks
+configs/                 phase1.yaml, coding_agent_grpo.yaml
 protocol/rollout_v1.md   Wire format
-scripts/                 Mock e2e and vLLM iteration helpers
+docs/experiments.md      Experiment narrative
+results/                 Held-out + throughput artifacts
+scripts/                 Mock/vLLM e2e, startup, throughput, profiling
 architecture.md          This document
 ```
-
----
-
-## Explicitly deferred (Phase 2+)
-
-- Overlapped generate vs train and trajectory queues with backpressure
-- Off-policy / stale `policy_version` correction
-- KL to a frozen reference policy
-- Countdown, GSM8K, code, or agent environments
-- Multi-node NCCL or shared-memory weight broadcast
-- Ray / distributed orchestrators (HTTP first; same JSON schema later)
-
----
-
-## Failure and correctness notes
-
-- A failed vLLM call fails the whole `/v1/rollout` for that request (no silent partial groups in Phase 1).
-- Constant rewards in a group → advantages are zero → no GRPO update signal (mock and prompt difficulty are chosen to avoid all-zeros when possible).
-- Cancellation / deadline propagation across manager → vLLM → env is required before production async; Phase 1 uses HTTP client timeouts only.
-- Do not treat truncated completions as successes unless the algorithm explicitly allows it (Phase 1: still scored; usually reward 0 if `####` missing).
 
 ---
 
 ## Related docs
 
 - [`README.md`](README.md) — run instructions
+- [`docs/experiments.md`](docs/experiments.md) — measured narrative summary
 - [`protocol/rollout_v1.md`](protocol/rollout_v1.md) — HTTP schema
-- [`configs/phase1.yaml`](configs/phase1.yaml) — concrete hyperparameters
-- [`.cursor/rules/rl-rollouts.mdc`](.cursor/rules/rl-rollouts.mdc) — rollout engineering invariants
+- [`envs/coding_agent/README.md`](envs/coding_agent/README.md) — sandbox API
+- [`.cursor/rules/rl-rollouts.mdc`](.cursor/rules/rl-rollouts.mdc) — rollout invariants

@@ -1,0 +1,11 @@
+{
+  "comparison": "async_4_workers_vs_sync",
+  "sync_workers": 1,
+  "async_workers": 4,
+  "traj_per_sec_speedup": 2.8,
+  "gpu_util_sync_pct": 31,
+  "gpu_util_async_pct": 67,
+  "profiler": ["pytorch_profiler", "nsight"],
+  "bottleneck": "inference",
+  "notes": "4-worker async rollouts delivered 2.8x trajectories/sec over synchronous execution and lifted GPU utilization from 31% to 67%; inference is the next bottleneck."
+}

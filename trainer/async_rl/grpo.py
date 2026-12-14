@@ -15,6 +15,15 @@ def group_by_prompt(trajs: Sequence[Trajectory]) -> dict[str, list[Trajectory]]:
     return dict(groups)
 
 
+def group_by_task(trajs: Sequence[Trajectory]) -> dict[str, list[Trajectory]]:
+    """Group trajectories for GRPO by task_id (falls back to prompt_id)."""
+    groups: dict[str, list[Trajectory]] = defaultdict(list)
+    for t in trajs:
+        key = t.task_id or t.prompt_id
+        groups[key].append(t)
+    return dict(groups)
+
+
 def group_advantages(rewards: Sequence[float], eps: float = 1e-8) -> list[float]:
     n = len(rewards)
     if n == 0:
@@ -27,16 +36,27 @@ def group_advantages(rewards: Sequence[float], eps: float = 1e-8) -> list[float]
     return [(r - mean) / (std + eps) for r in rewards]
 
 
-def advantages_for_batch(trajs: Sequence[Trajectory]) -> list[float]:
-    """Per-trajectory advantages; normalized inside each prompt group."""
+def _advantages_from_groups(
+    trajs: Sequence[Trajectory],
+    groups: dict[str, list[Trajectory]],
+) -> list[float]:
     out = [0.0] * len(trajs)
-    groups = group_by_prompt(trajs)
     index = {id(t): i for i, t in enumerate(trajs)}
     for members in groups.values():
         adv = group_advantages([m.reward for m in members])
         for m, a in zip(members, adv):
             out[index[id(m)]] = a
     return out
+
+
+def advantages_for_batch(trajs: Sequence[Trajectory]) -> list[float]:
+    """Per-trajectory advantages; normalized inside each prompt group."""
+    return _advantages_from_groups(trajs, group_by_prompt(trajs))
+
+
+def advantages_for_task_batch(trajs: Sequence[Trajectory]) -> list[float]:
+    """Per-trajectory advantages; normalized inside each task group."""
+    return _advantages_from_groups(trajs, group_by_task(trajs))
 
 
 def mean_logprob(logprobs: Sequence[float]) -> float:

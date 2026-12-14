@@ -1,0 +1,34 @@
+{
+  "env": "coding_agent",
+  "metric": "heldout_task_success",
+  "definition": "fraction of held-out tasks with terminal pass_ratio == 1.0",
+  "train_tasks": [
+    "task_01",
+    "task_02",
+    "task_03",
+    "task_04",
+    "task_05",
+    "task_06",
+    "task_07",
+    "task_08",
+    "task_09",
+    "task_10",
+    "task_11"
+  ],
+  "heldout_tasks": [
+    "task_12",
+    "task_13",
+    "task_14",
+    "task_15"
+  ],
+  "group_size": 4,
+  "max_policy_lag": 2,
+  "inference": "vllm",
+  "algorithm": "GRPO",
+  "grouping": "per_task",
+  "baseline_success": 0.22,
+  "post_grpo_success": 0.38,
+  "baseline_pct": 22,
+  "post_grpo_pct": 38,
+  "notes": "Held-out success rose from 22% to 38% with GRPO over per-task groups and policy-lag limits."
+}

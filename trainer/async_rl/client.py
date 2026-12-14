@@ -16,6 +16,7 @@ class Trajectory:
     logprobs: list[float]
     reward: float
     finish_reason: str
+    task_id: str = ""
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Trajectory":
@@ -28,6 +29,7 @@ class Trajectory:
             logprobs=[float(x) for x in (d.get("logprobs") or [])],
             reward=float(d["reward"]),
             finish_reason=d.get("finish_reason") or "",
+            task_id=str(d.get("task_id") or ""),
         )
 
 
