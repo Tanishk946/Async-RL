@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/Tanishk946/Async-RL/manager/internal/rollout"
@@ -26,10 +27,7 @@ func (s *Server) Mux() *http.ServeMux {
 
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]string{
-		"status":          "ok",
-		"policy_version":  s.manager.PolicyVersion(),
-	})
+	_ = json.NewEncoder(w).Encode(s.manager.HealthSnapshot())
 }
 
 func (s *Server) rollout(w http.ResponseWriter, r *http.Request) {
@@ -40,7 +38,18 @@ func (s *Server) rollout(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := s.manager.Rollout(r.Context(), req)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		status := http.StatusBadRequest
+		switch {
+		case errors.Is(err, rollout.ErrQueueFull):
+			status = http.StatusServiceUnavailable
+		case errors.Is(err, rollout.ErrPolicyTooOld):
+			status = http.StatusConflict
+		case errors.Is(err, rollout.ErrShutdown):
+			status = http.StatusServiceUnavailable
+		case errors.Is(err, r.Context().Err()):
+			status = http.StatusRequestTimeout
+		}
+		http.Error(w, err.Error(), status)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

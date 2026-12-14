@@ -13,26 +13,29 @@ type Prompt struct {
 }
 
 type RolloutRequest struct {
-	PolicyVersion string          `json:"policy_version"`
-	Prompts       []Prompt        `json:"prompts"`
-	GroupSize     int             `json:"group_size"`
-	Sampling      SamplingParams  `json:"sampling"`
+	PolicyVersion string         `json:"policy_version"`
+	Prompts       []Prompt       `json:"prompts"`
+	GroupSize     int            `json:"group_size"`
+	Sampling      SamplingParams `json:"sampling"`
 }
 
+// Trajectory is an immutable rollout sample stamped with identity metadata.
 type Trajectory struct {
-	PromptID       string    `json:"prompt_id"`
-	PolicyVersion  string    `json:"policy_version"`
-	PromptText     string    `json:"prompt_text"`
-	Completion     string    `json:"completion"`
-	TokenIDs       []int     `json:"token_ids"`
-	Logprobs       []float64 `json:"logprobs"`
-	Reward         float64   `json:"reward"`
-	FinishReason   string    `json:"finish_reason"`
+	TrajectoryID  string    `json:"trajectory_id"`
+	WorkerID      string    `json:"worker_id"`
+	PromptID      string    `json:"prompt_id"`
+	PolicyVersion string    `json:"policy_version"`
+	PromptText    string    `json:"prompt_text"`
+	Completion    string    `json:"completion"`
+	TokenIDs      []int     `json:"token_ids"`
+	Logprobs      []float64 `json:"logprobs"`
+	Reward        float64   `json:"reward"`
+	FinishReason  string    `json:"finish_reason"`
 }
 
 type RolloutResponse struct {
-	PolicyVersion string        `json:"policy_version"`
-	Trajectories  []Trajectory  `json:"trajectories"`
+	PolicyVersion string       `json:"policy_version"`
+	Trajectories  []Trajectory `json:"trajectories"`
 }
 
 type PolicyUpdate struct {

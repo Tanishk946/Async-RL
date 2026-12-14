@@ -16,6 +16,10 @@ func main() {
 	vllmURL := flag.String("vllm-url", "http://127.0.0.1:8000/v1", "vLLM OpenAI base URL")
 	vllmModel := flag.String("vllm-model", "Qwen/Qwen2.5-0.5B-Instruct", "served model name")
 	policy := flag.String("policy-version", "v0", "initial policy_version stamp")
+	workers := flag.Int("workers", 4, "bounded rollout worker pool size")
+	queueSize := flag.Int("queue-size", 64, "bounded job queue capacity")
+	maxRetries := flag.Int("max-retries", 2, "max completer retries when no trajectory was produced")
+	maxPolicyLag := flag.Int("max-policy-lag", 2, "max allowed policy_version lag behind current")
 	flag.Parse()
 
 	var completer vllm.Completer
@@ -27,7 +31,17 @@ func main() {
 		completer = vllm.New(*vllmURL, *vllmModel)
 	}
 
-	mgr := rollout.New(completer, *policy)
+	cfg := rollout.Config{
+		Workers:      *workers,
+		QueueSize:    *queueSize,
+		MaxRetries:   *maxRetries,
+		MaxPolicyLag: *maxPolicyLag,
+	}
+	mgr := rollout.New(completer, *policy, cfg)
+	defer mgr.Close()
+
 	srv := api.New(mgr)
+	log.Printf("workers=%d queue_size=%d max_retries=%d max_policy_lag=%d",
+		cfg.Workers, cfg.QueueSize, cfg.MaxRetries, cfg.MaxPolicyLag)
 	log.Fatal(http.ListenAndServe(*addr, srv.Mux()))
 }
