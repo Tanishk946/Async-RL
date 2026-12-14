@@ -1,0 +1,56 @@
+# Coding-agent GRPO over per-task trajectory groups.
+# Tokenizer/chat template live only in the Python trainer.
+# Shared inference: vLLM (continuous batching, PagedAttention).
+
+model:
+  name: Qwen/Qwen2.5-0.5B-Instruct
+  lora_r: 8
+  lora_alpha: 16
+  lora_dropout: 0.0
+  target_modules: [q_proj, v_proj]
+  max_seq_len: 2048
+
+rollout:
+  manager_url: http://127.0.0.1:8080
+  vllm_url: http://127.0.0.1:8000/v1
+  vllm_model: Qwen/Qwen2.5-0.5B-Instruct
+  group_size: 4
+  prompts_per_step: 4
+  max_tokens: 512
+  temperature: 0.8
+  top_p: 0.95
+  stop: ["<|im_end|>", "<|endoftext|>"]
+  workers: 4
+  max_policy_lag: 2
+
+env:
+  name: coding_agent
+  sandbox: docker
+  memory: 512m
+  cpus: "1.0"
+  train_tasks:
+    - task_01
+    - task_02
+    - task_03
+    - task_04
+    - task_05
+    - task_06
+    - task_07
+    - task_08
+    - task_09
+    - task_10
+    - task_11
+  heldout_tasks:
+    - task_12
+    - task_13
+    - task_14
+    - task_15
+
+train:
+  lr: 1.0e-5
+  clip_eps: 0.2
+  kl_coeff: 0.0
+  max_grad_norm: 1.0
+  policy_version: "v0"
+  checkpoint_dir: checkpoints/coding_agent_grpo
+  group_by: task

@@ -29,6 +29,8 @@ Response:
   "policy_version": "v0",
   "trajectories": [
     {
+      "trajectory_id": "550e8400-e29b-41d4-a716-446655440000",
+      "worker_id": "worker-1",
       "prompt_id": "p0",
       "policy_version": "v0",
       "prompt_text": "...",
@@ -42,7 +44,23 @@ Response:
 }
 ```
 
+### Trajectory identity
+
+| Field | Meaning |
+| --- | --- |
+| `trajectory_id` | UUID assigned before completion; used for idempotency so retries cannot deliver duplicate trajectories to the learner |
+| `worker_id` | Scheduler worker that produced the sample |
+| `policy_version` | Policy stamp for this sample |
+
 Group size `G` means `G` trajectories per prompt id. GRPO advantages are computed in Python over each prompt group.
+
+### Errors
+
+| Condition | HTTP status |
+| --- | --- |
+| Validation / completer failure | 400 |
+| `policy_version` lag > `max_policy_lag` | 409 |
+| Bounded queue full (backpressure) | 503 |
 
 ## `POST /v1/policy`
 
@@ -53,3 +71,38 @@ Group size `G` means `G` trajectories per prompt id. GRPO advantages are compute
 Stamps future rollouts. Reloading vLLM weights is the trainer's/orchestrator's job in phase 1 (restart vLLM from the checkpoint).
 
 ## `GET /healthz`
+
+```json
+{
+  "status": "ok",
+  "worker_alive": 4,
+  "queue_depth": 0,
+  "in_flight": 0,
+  "policy_version": "v0",
+  "last_recovery_unix": 0,
+  "rollout_throughput": 12,
+  "rejected": 0,
+  "retries": 0,
+  "cancellations": 0
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `worker_alive` | Workers currently alive in the pool |
+| `queue_depth` | Jobs waiting on the bounded queue |
+| `in_flight` | Jobs currently executing inside workers |
+| `policy_version` | Manager's current policy stamp |
+| `last_recovery_unix` | Unix time of the most recent dead-worker restart (0 if none) |
+| `rollout_throughput` | Cumulative trajectories successfully produced |
+| `rejected` | Enqueues rejected by backpressure / shutdown |
+| `retries` | Completer retries after failures that produced no trajectory |
+| `cancellations` | Rollouts aborted by context cancellation |
+
+## Scheduler notes
+
+- Bounded worker pool (`-workers`, default 4) and bounded job queue (`-queue-size`).
+- Enqueue is context-aware with a timeout; the queue is never unbounded.
+- Completer calls are retried only when they fail without producing a trajectory (`-max-retries`).
+- Requested `policy_version` may lag the current version by at most `-max-policy-lag` (default 2).
+- A worker supervisor restarts dead/panicked workers in under 10s.

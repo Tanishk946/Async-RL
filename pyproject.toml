@@ -28,8 +28,12 @@ dev = [
 async-rl-train = "async_rl.train:main"
 
 [tool.setuptools.packages.find]
-where = ["trainer"]
+where = ["trainer", "envs"]
+
+[tool.setuptools.package-data]
+coding_agent = ["tasks/**/*", "Dockerfile"]
 
 [tool.pytest.ini_options]
-testpaths = ["trainer/tests"]
-pythonpath = ["trainer"]
+testpaths = ["trainer/tests", "envs/coding_agent/tests"]
+pythonpath = ["trainer", "envs"]
+norecursedirs = [".git", ".venv", ".deps", "*.egg-info", "node_modules"]
